@@ -210,8 +210,13 @@ class TurnstileAPIServer:
 
             if self.debug:
                 logger.debug(f"Browser {index}: Starting Turnstile response retrieval loop")
+            try:
+                await page.wait_for_selector("iframe[src*='challenges.cloudflare.com']", timeout=15000)
+            except Exception:
+                pass
+            await asyncio.sleep(2)
 
-            for _ in range(10):
+            for _ in range(30):
                 try:
                     turnstile_check = await page.input_value("[name=cf-turnstile-response]", timeout=2000)
                     if turnstile_check == "":
@@ -219,7 +224,7 @@ class TurnstileAPIServer:
                             logger.debug(f"Browser {index}: Attempt {_} - No Turnstile response yet")
                         
                         await page.locator("//div[@class='cf-turnstile']").click(timeout=1000)
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(2)
                     else:
                         elapsed_time = round(time.time() - start_time, 3)
 
