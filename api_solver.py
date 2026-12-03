@@ -120,6 +120,7 @@ class TurnstileAPIServer:
         """Set up the application routes."""
         self.app.before_serving(self._startup)
         self.app.route('/turnstile', methods=['GET'])(self.process_turnstile)
+        self.app.route('/javzimu_search', methods=['GET'])(self.javzimu_search)
         self.app.route('/result', methods=['GET'])(self.get_result)
         self.app.route('/')(self.index)
 
@@ -251,6 +252,78 @@ class TurnstileAPIServer:
                 logger.debug(f"Browser {index}: Clearing page state")
 
             await context.close()
+            await self.browser_pool.put((index, browser))
+
+    async def _jz_fetch(self, page, name: str, token: str = None):
+        """In-page fetch of the javzimu search API (real browser context)."""
+        return await page.evaluate("""async ([name, tok]) => {
+            const headers = tok ? {'X-Turnstile-Token': tok} : {};
+            const r = await fetch('/api/search?name=' + encodeURIComponent(name), {headers});
+            return {status: r.status, body: await r.text()};
+        }""", [name, token])
+
+    async def _jz_solve_widget(self, page, name: str):
+        """Open the real search page, wait for the Turnstile widget, return its token."""
+        await page.goto(f"https://javzimu.com/search/{name}", timeout=30000)
+        for _ in range(30):
+            await page.wait_for_timeout(2000)
+            try:
+                token = await page.input_value("[name=cf-turnstile-response]", timeout=1000)
+            except Exception:
+                token = None
+            if token:
+                return token
+            try:
+                frame = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
+                await frame.locator("input[type=checkbox]").click(timeout=1500)
+            except Exception:
+                try:
+                    await page.locator("//div[contains(@class,'cf-turnstile')]").click(timeout=1000)
+                except Exception:
+                    pass
+        return None
+
+    async def javzimu_search(self):
+        """GET /javzimu_search?name=KW -> {status, body} of the site search API,
+        fetched from a real browser page on javzimu.com. The site gates
+        non-browser clients (TLS fingerprint) with Turnstile even from IPs
+        that pass in a real browser, and synthetic-page tokens fail its
+        siteverify; a real page context passes (2026-12-03 NAS tests).
+        If the in-page fetch is gated, solve the real widget and retry."""
+        name = request.args.get('name')
+        if not name:
+            return jsonify({"status": "error", "error": "'name' is required"}), 400
+        index, browser = await self.browser_pool.get()
+        context = None
+        try:
+            proxy = None
+            if self.proxy_support:
+                proxy_file_path = os.path.join(os.getcwd(), "proxies.txt")
+                with open(proxy_file_path) as proxy_file:
+                    proxies = [line.strip() for line in proxy_file if line.strip()]
+                proxy = random.choice(proxies) if proxies else None
+            context = await browser.new_context(proxy={"server": proxy} if proxy else None)
+            page = await context.new_page()
+            await page.goto("https://javzimu.com/", timeout=30000)
+            await page.wait_for_timeout(1500)
+            res = await self._jz_fetch(page, name)
+            try:
+                gated = json.loads(res["body"]).get("turnstile_required")
+            except Exception:
+                gated = False
+            if gated:
+                if self.debug:
+                    logger.debug(f"Browser {index}: javzimu gated, solving real widget")
+                token = await self._jz_solve_widget(page, name)
+                if token:
+                    res = await self._jz_fetch(page, name, token)
+            return jsonify(res), 200
+        except Exception as e:
+            logger.error(f"javzimu_search error: {str(e)}")
+            return jsonify({"status": "error", "error": str(e)}), 500
+        finally:
+            if context:
+                await context.close()
             await self.browser_pool.put((index, browser))
 
     async def process_turnstile(self):
