@@ -91,7 +91,7 @@ class TurnstileAPIServer:
         self.thread_count = thread
         self.proxy_support = proxy_support
         self.browser_pool = asyncio.Queue()
-        self.browser_args = []
+        self.browser_args = ["--no-sandbox"]  # NAS Docker packaging: non-root container
         if useragent:
             self.browser_args.append(f"--user-agent={useragent}")
 

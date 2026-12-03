@@ -1,0 +1,24 @@
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    DEBIAN_FRONTEND=noninteractive \
+    TZ=America/New_York
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends xvfb tzdata fonts-liberation fonts-noto-cjk ca-certificates \
+ && pip install --no-cache-dir -r requirements.txt \
+ && python -m patchright install --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY api_solver.py entrypoint.sh ./
+RUN useradd -m solver \
+ && chown -R solver:solver /app /ms-playwright \
+ && chmod +x entrypoint.sh
+
+USER solver
+EXPOSE 5000
+ENTRYPOINT ["./entrypoint.sh"]
