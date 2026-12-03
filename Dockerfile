@@ -9,7 +9,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN apt-get update \
- && apt-get install -y --no-install-recommends xvfb tzdata fonts-liberation fonts-noto-cjk ca-certificates \
+ && apt-get install -y --no-install-recommends xvfb xauth tzdata fonts-liberation fonts-noto-cjk ca-certificates \
  && pip install --no-cache-dir -r requirements.txt \
  && python -m patchright install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/*
