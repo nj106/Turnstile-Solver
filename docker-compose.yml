@@ -1,14 +1,6 @@
 services:
   turnstile-solver:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        HTTP_PROXY: ${HTTP_PROXY:-}
-        HTTPS_PROXY: ${HTTPS_PROXY:-}
-        http_proxy: ${HTTP_PROXY:-}
-        https_proxy: ${HTTPS_PROXY:-}
-    image: turnstile-solver:local
+    image: ghcr.io/nj106/turnstile-solver:latest
     container_name: turnstile-solver
     ports:
       - "5077:5000"
