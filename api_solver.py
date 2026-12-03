@@ -129,9 +129,33 @@ class TurnstileAPIServer:
         logger.info("Starting browser initialization")
         try:
             await self._initialize_browser()
+            await self._jz_init()
         except Exception as e:
             logger.error(f"Failed to initialize browser: {str(e)}")
             raise
+
+    async def _jz_init(self) -> None:
+        """Dedicated browser + persistent page for javzimu_search (cookies/quota
+        must survive across requests; a fresh context per request re-gates)."""
+        self._jz_lock = asyncio.Lock()
+        self._jz_page = None
+        playwright = await async_playwright().start()
+        self._jz_browser = await playwright.chromium.launch(
+            headless=self.headless, args=self.browser_args)
+        await self._jz_new_page()
+        logger.success("javzimu browser ready")
+
+    async def _jz_new_page(self) -> None:
+        proxy = None
+        if self.proxy_support:
+            proxy_file_path = os.path.join(os.getcwd(), "proxies.txt")
+            with open(proxy_file_path) as proxy_file:
+                proxies = [line.strip() for line in proxy_file if line.strip()]
+            proxy = random.choice(proxies) if proxies else None
+        context = await self._jz_browser.new_context(proxy={"server": proxy} if proxy else None)
+        self._jz_page = await context.new_page()
+        await self._jz_page.goto("https://javzimu.com/", timeout=30000)
+        await self._jz_page.wait_for_timeout(1500)
 
     async def _initialize_browser(self) -> None:
         """Initialize the browser and create the page pool."""
@@ -263,68 +287,70 @@ class TurnstileAPIServer:
         }""", [name, token])
 
     async def _jz_solve_widget(self, page, name: str):
-        """Open the real search page, wait for the Turnstile widget, return its token."""
-        await page.goto(f"https://javzimu.com/search/{name}", timeout=30000)
-        for _ in range(30):
-            await page.wait_for_timeout(2000)
+        """Open the real search page, solve the Turnstile widget, return token (<=~45s)."""
+        await page.goto(f"https://javzimu.com/search/{name}", timeout=20000)
+        try:
+            await page.wait_for_selector("iframe[src*='challenges.cloudflare.com']", timeout=15000)
+        except Exception:
+            pass
+        clicked = False
+        for _ in range(45):
             try:
-                token = await page.input_value("[name=cf-turnstile-response]", timeout=1000)
+                token = await page.input_value("[name=cf-turnstile-response]", timeout=800)
             except Exception:
                 token = None
             if token:
                 return token
-            try:
-                frame = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
-                await frame.locator("input[type=checkbox]").click(timeout=1500)
-            except Exception:
+            if not clicked:
                 try:
-                    await page.locator("//div[contains(@class,'cf-turnstile')]").click(timeout=1000)
+                    frame = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
+                    await frame.locator("input[type=checkbox]").click(timeout=2000)
+                    clicked = True
                 except Exception:
-                    pass
+                    try:
+                        await page.locator("iframe[src*='challenges.cloudflare.com']").first.click(
+                            position={"x": 30, "y": 30}, timeout=2000)
+                        clicked = True
+                    except Exception:
+                        pass
+            await page.wait_for_timeout(1000)
         return None
 
     async def javzimu_search(self):
         """GET /javzimu_search?name=KW -> {status, body} of the site search API,
-        fetched from a real browser page on javzimu.com. The site gates
-        non-browser clients (TLS fingerprint) with Turnstile even from IPs
-        that pass in a real browser, and synthetic-page tokens fail its
-        siteverify; a real page context passes (2026-12-03 NAS tests).
-        If the in-page fetch is gated, solve the real widget and retry."""
+        fetched from a persistent real-browser page on javzimu.com. The site
+        gates non-browser clients (TLS fingerprint) with Turnstile even from
+        IPs that pass in a real browser, and synthetic-page tokens fail its
+        siteverify (2026-12-03 NAS tests). If the in-page fetch is gated,
+        solve the real widget and retry with its token."""
         name = request.args.get('name')
         if not name:
             return jsonify({"status": "error", "error": "'name' is required"}), 400
-        index, browser = await self.browser_pool.get()
-        context = None
-        try:
-            proxy = None
-            if self.proxy_support:
-                proxy_file_path = os.path.join(os.getcwd(), "proxies.txt")
-                with open(proxy_file_path) as proxy_file:
-                    proxies = [line.strip() for line in proxy_file if line.strip()]
-                proxy = random.choice(proxies) if proxies else None
-            context = await browser.new_context(proxy={"server": proxy} if proxy else None)
-            page = await context.new_page()
-            await page.goto("https://javzimu.com/", timeout=30000)
-            await page.wait_for_timeout(1500)
-            res = await self._jz_fetch(page, name)
+        async with self._jz_lock:
             try:
-                gated = json.loads(res["body"]).get("turnstile_required")
-            except Exception:
-                gated = False
-            if gated:
-                if self.debug:
-                    logger.debug(f"Browser {index}: javzimu gated, solving real widget")
-                token = await self._jz_solve_widget(page, name)
-                if token:
-                    res = await self._jz_fetch(page, name, token)
-            return jsonify(res), 200
-        except Exception as e:
-            logger.error(f"javzimu_search error: {str(e)}")
-            return jsonify({"status": "error", "error": str(e)}), 500
-        finally:
-            if context:
-                await context.close()
-            await self.browser_pool.put((index, browser))
+                if self._jz_page is None or self._jz_page.is_closed():
+                    await self._jz_new_page()
+                page = self._jz_page
+                if "javzimu.com" not in page.url:
+                    await page.goto("https://javzimu.com/", timeout=20000)
+                res = await self._jz_fetch(page, name)
+                try:
+                    gated = json.loads(res["body"]).get("turnstile_required")
+                except Exception:
+                    gated = False
+                if gated:
+                    logger.debug("javzimu gated, solving real widget")
+                    token = await self._jz_solve_widget(page, name)
+                    if token:
+                        res = await self._jz_fetch(page, name, token)
+                        logger.debug(f"javzimu token retry status={res['status']}")
+                    else:
+                        logger.debug("javzimu widget solve failed")
+                return jsonify(res), 200
+            except Exception as e:
+                logger.error(f"javzimu_search error: {str(e)}")
+                self._jz_page = None
+                return jsonify({"status": "error", "error": str(e)}), 500
 
     async def process_turnstile(self):
         """Handle the /turnstile endpoint requests."""
