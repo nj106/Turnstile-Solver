@@ -343,7 +343,9 @@ class TurnstileAPIServer:
                     await page.goto("https://javzimu.com/", timeout=20000)
                 res = await self._jz_fetch(page, name)
                 try:
-                    gated = json.loads(res["body"]).get("turnstile_required")
+                    _b = json.loads(res["body"])
+                    gated = _b.get("turnstile_required")
+                    logger.debug(f"javzimu search name={name} status={res['status']} remaining={_b.get('remaining')} gated={bool(gated)}")
                 except Exception:
                     gated = False
                 if gated:
