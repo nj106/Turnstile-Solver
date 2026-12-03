@@ -287,32 +287,40 @@ class TurnstileAPIServer:
         }""", [name, token])
 
     async def _jz_solve_widget(self, page, name: str):
-        """Open the real search page, solve the Turnstile widget, return token (<=~45s)."""
+        """Open the real search page, click the Turnstile checkbox once and
+        wait patiently (<=~100s). Repeated rapid clicks reset the challenge;
+        a single click + long poll is the reliable pattern."""
         await page.goto(f"https://javzimu.com/search/{name}", timeout=20000)
         try:
             await page.wait_for_selector("iframe[src*='challenges.cloudflare.com']", timeout=15000)
         except Exception:
-            pass
-        clicked = False
-        for _ in range(45):
+            return None
+        await page.wait_for_timeout(2500)
+        box = await page.locator("iframe[src*='challenges.cloudflare.com']").first.bounding_box()
+        if not box:
+            return None
+        async def _click():
+            await page.mouse.move(box["x"] + 120, box["y"] + 20, steps=12)
+            await page.wait_for_timeout(400)
+            await page.mouse.move(box["x"] + 27, box["y"] + box["height"] / 2, steps=8)
+            await page.wait_for_timeout(300)
+            await page.mouse.click(box["x"] + 27, box["y"] + box["height"] / 2)
+        await _click()
+        for i in range(100):
             try:
-                token = await page.input_value("[name=cf-turnstile-response]", timeout=800)
+                token = await page.evaluate(
+                    "() => { try { return window.turnstile && window.turnstile.getResponse(); } catch(e) { return null; } }")
             except Exception:
                 token = None
+            if not token:
+                try:
+                    token = await page.input_value("[name=cf-turnstile-response]", timeout=600)
+                except Exception:
+                    token = None
             if token:
                 return token
-            if not clicked:
-                try:
-                    frame = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
-                    await frame.locator("input[type=checkbox]").click(timeout=2000)
-                    clicked = True
-                except Exception:
-                    try:
-                        await page.locator("iframe[src*='challenges.cloudflare.com']").first.click(
-                            position={"x": 30, "y": 30}, timeout=2000)
-                        clicked = True
-                    except Exception:
-                        pass
+            if i == 35:
+                await _click()
             await page.wait_for_timeout(1000)
         return None
 
