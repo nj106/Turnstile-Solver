@@ -2,6 +2,7 @@ services:
   turnstile-solver:
     image: ghcr.io/nj106/turnstile-solver:latest
     container_name: turnstile-solver
+    network_mode: bridge
     ports:
       - "5077:5000"
     environment:
