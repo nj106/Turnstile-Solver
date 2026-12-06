@@ -6,6 +6,7 @@ import json
 import random
 import logging
 import asyncio
+import re
 import argparse
 from quart import Quart, request, jsonify
 from camoufox.async_api import AsyncCamoufox
@@ -324,6 +325,41 @@ class TurnstileAPIServer:
             await page.wait_for_timeout(1000)
         return None
 
+    async def _jz_solve_captcha(self, page, name: str):
+        """Complete the site SVG image verification in the real page:
+        the captcha is a data-URI SVG whose <text> chars (sorted by x)
+        spell the code. Success grants this egress IP a search quota
+        window (same mechanism javsubs' Python path uses)."""
+        import base64 as _b64
+        await page.goto(f"https://javzimu.com/search/{name}", timeout=20000)
+        try:
+            await page.wait_for_selector('input[placeholder="输入验证码"]', timeout=15000)
+        except Exception:
+            return False
+        for _try in range(3):
+            src = await page.evaluate(
+                "() => { const i=document.querySelector('img[alt=\"验证码\"]'); return i ? i.src : null; }")
+            if not src or "base64," not in src:
+                await page.wait_for_timeout(1500)
+                continue
+            svg = _b64.b64decode(src.split("base64,", 1)[1]).decode("utf-8", "replace")
+            chars = re.findall(r'<text[^>]*\bx="([\d.]+)"[^>]*>([^<])</text>', svg)
+            if not chars:
+                chars = re.findall(r'<text[^>]*>([^<])</text>', svg)
+                code = "".join(chars)
+            else:
+                code = "".join(ch for _, ch in sorted(chars, key=lambda t: float(t[0])))
+            if not code:
+                return False
+            await page.fill('input[placeholder="输入验证码"]', code)
+            await page.click('button:has-text("继续搜索")')
+            await page.wait_for_timeout(2500)
+            still = await page.query_selector('input[placeholder="输入验证码"]')
+            if not still:
+                return True
+            logger.debug("javzimu captcha retry")
+        return False
+
     async def javzimu_search(self):
         """GET /javzimu_search?name=KW -> {status, body} of the site search API,
         fetched from a persistent real-browser page on javzimu.com. The site
@@ -348,6 +384,16 @@ class TurnstileAPIServer:
                     logger.debug(f"javzimu search name={name} status={res['status']} remaining={_b.get('remaining')} gated={bool(gated)}")
                 except Exception:
                     gated = False
+                if isinstance(_b, dict) and _b.get("captcha_required"):
+                    logger.debug("javzimu captcha required, solving in page")
+                    if await self._jz_solve_captcha(page, name):
+                        res = await self._jz_fetch(page, name)
+                        try:
+                            _b = json.loads(res["body"])
+                            gated = _b.get("turnstile_required")
+                        except Exception:
+                            gated = False
+                        logger.debug(f"javzimu post-captcha status={res['status']}")
                 if gated:
                     logger.debug("javzimu gated, solving real widget")
                     token = await self._jz_solve_widget(page, name)
