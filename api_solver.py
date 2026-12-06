@@ -378,6 +378,7 @@ class TurnstileAPIServer:
                 if "javzimu.com" not in page.url:
                     await page.goto("https://javzimu.com/", timeout=20000)
                 res = await self._jz_fetch(page, name)
+                _b = {}
                 try:
                     _b = json.loads(res["body"])
                     gated = _b.get("turnstile_required")
