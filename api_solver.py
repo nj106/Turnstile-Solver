@@ -328,9 +328,10 @@ class TurnstileAPIServer:
             else:
                 context = await browser.new_context()
             page = await context.new_page()
-            turnstile_div = f'<div class="cf-turnstile" style="background: white;" data-sitekey="{sitekey}" data-action="{action}"></div>'
-            page_data = self.HTML_TEMPLATE.replace("<!-- cf turnstile -->", turnstile_div)
-            await page.route(base + '/', lambda route: route.fulfill(body=page_data, status=200))
+            page_data = ('<!DOCTYPE html><html><head><meta charset="UTF-8">'
+                '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script></head>'
+                f'<body><div class="cf-turnstile" style="background: white;" data-sitekey="{sitekey}" data-action="{action}"></div></body></html>')
+            await page.route(base + '/', lambda route: route.fulfill(body=page_data, status=200, content_type='text/html'))
             await page.goto(base + '/', timeout=60000)
             try:
                 await page.wait_for_selector("iframe[src*='challenges.cloudflare.com']", timeout=15000)
@@ -359,7 +360,7 @@ class TurnstileAPIServer:
                     headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t})});
                 return [r.status, await r.text()];
             }""", token)
-            logger.info(f"ltx-gate verify status={res[0]}")
+            logger.info(f"ltx-gate verify status={res[0]} body={str(res[1])[:200]}")
             if res[0] != 200:
                 return None
             cookies = await context.cookies()
