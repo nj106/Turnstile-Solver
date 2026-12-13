@@ -122,6 +122,7 @@ class TurnstileAPIServer:
         self.app.before_serving(self._startup)
         self.app.route('/turnstile', methods=['GET'])(self.process_turnstile)
         self.app.route('/javzimu_search', methods=['GET'])(self.javzimu_search)
+        self.app.route('/ltx-gate', methods=['POST'])(self.ltx_gate)
         self.app.route('/result', methods=['GET'])(self.get_result)
         self.app.route('/')(self.index)
 
@@ -277,6 +278,104 @@ class TurnstileAPIServer:
                 logger.debug(f"Browser {index}: Clearing page state")
 
             await context.close()
+            await self.browser_pool.put((index, browser))
+
+
+    async def ltx_gate(self):
+        """Solve ltxlib Turnstile gate in-browser and export cookies+UA.
+
+        POST {base, sitekey, action} -> {cookies, user_agent, expires_at}.
+        base is allowlisted to ltxlib only (endpoint is unauthenticated on LAN).
+        """
+        data = await request.get_json(silent=True) or {}
+        base = str(data.get('base', '')).rstrip('/')
+        sitekey = str(data.get('sitekey', ''))
+        action = str(data.get('action', 'gate'))
+        if base != 'https://ltxlib.dpdns.org':
+            return jsonify({"error": "base not allowed"}), 403
+        if not re.fullmatch(r'[A-Za-z0-9_-]{10,64}', sitekey) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', action):
+            return jsonify({"error": "bad sitekey/action"}), 400
+        try:
+            result = await asyncio.wait_for(self._solve_ltx_gate(base, sitekey, action), timeout=150)
+        except asyncio.TimeoutError:
+            return jsonify({"error": "gate timeout"}), 504
+        except Exception as e:
+            logger.error(f"ltx-gate failed: {type(e).__name__}")
+            return jsonify({"error": "gate failed"}), 502
+        if not result:
+            return jsonify({"error": "gate failed"}), 502
+        return jsonify(result)
+
+    async def _solve_ltx_gate(self, base, sitekey, action):
+        index, browser = await asyncio.wait_for(self.browser_pool.get(), timeout=30)
+        context = None
+        try:
+            proxy = None
+            if self.proxy_support:
+                proxy_file_path = os.path.join(os.getcwd(), "proxies.txt")
+                with open(proxy_file_path) as proxy_file:
+                    proxies = [line.strip() for line in proxy_file if line.strip()]
+                proxy = random.choice(proxies) if proxies else None
+            if proxy:
+                parts = proxy.split(':')
+                if len(parts) == 3:
+                    context = await browser.new_context(proxy={"server": proxy})
+                elif len(parts) == 5:
+                    scheme, ip, port, user, pw = parts
+                    context = await browser.new_context(proxy={"server": f"{scheme}://{ip}:{port}", "username": user, "password": pw})
+                else:
+                    raise ValueError("Invalid proxy format")
+            else:
+                context = await browser.new_context()
+            page = await context.new_page()
+            turnstile_div = f'<div class="cf-turnstile" style="background: white;" data-sitekey="{sitekey}" data-action="{action}"></div>'
+            page_data = self.HTML_TEMPLATE.replace("<!-- cf turnstile -->", turnstile_div)
+            await page.route(base + '/', lambda route: route.fulfill(body=page_data, status=200))
+            await page.goto(base + '/', timeout=60000)
+            try:
+                await page.wait_for_selector("iframe[src*='challenges.cloudflare.com']", timeout=15000)
+            except Exception:
+                pass
+            await page.eval_on_selector("//div[@class='cf-turnstile']", "el => el.style.width = '70px'")
+            await asyncio.sleep(2)
+            token = ''
+            for _ in range(40):
+                try:
+                    token = await page.input_value("[name=cf-turnstile-response]", timeout=2000)
+                except Exception:
+                    token = ''
+                if token:
+                    break
+                try:
+                    await page.locator("//div[@class='cf-turnstile']").click(timeout=1000)
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+            if not token:
+                logger.error("ltx-gate: no turnstile token")
+                return None
+            res = await page.evaluate("""async (t) => {
+                const r = await fetch('/api/verify', {method: 'POST', credentials: 'include',
+                    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t})});
+                return [r.status, await r.text()];
+            }""", token)
+            logger.info(f"ltx-gate verify status={res[0]}")
+            if res[0] != 200:
+                return None
+            cookies = await context.cookies()
+            ua = await page.evaluate("() => navigator.userAgent")
+            out = [{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c["path"]}
+                   for c in cookies if c["domain"].endswith("ltxlib.dpdns.org")]
+            exps = [c["expires"] for c in cookies if c.get("expires", -1) and c["expires"] > 0]
+            expires_at = int(min(exps)) if exps else int(time.time()) + 3600
+            logger.success(f"ltx-gate ok cookies={[c['name'] for c in out]}")
+            return {"cookies": out, "user_agent": ua, "expires_at": expires_at}
+        finally:
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:
+                    pass
             await self.browser_pool.put((index, browser))
 
     async def _jz_fetch(self, page, name: str, token: str = None):
