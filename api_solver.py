@@ -404,12 +404,23 @@ class TurnstileAPIServer:
                   } catch (e) { window.__ltxGateErr = 'render-throw:' + String(e).slice(0, 100); }
                 };
                 window.__ltxTsType = typeof window.turnstile;
-                if (window.turnstile) render();
-                else {
+                // api.js script onload fires before window.turnstile is
+                // defined; poll until ready (up to 60s) then render once.
+                let tries = 0;
+                const iv = setInterval(() => {
+                    window.__ltxTsType = typeof window.turnstile;
+                    if (window.turnstile && window.turnstile.render) {
+                        clearInterval(iv);
+                        render();
+                    } else if (++tries > 120) {
+                        clearInterval(iv);
+                        window.__ltxGateErr = 'turnstile-never-ready';
+                    }
+                }, 500);
+                if (!window.turnstile) {
                     const sc = document.createElement('script');
                     sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
                     sc.async = true;
-                    sc.onload = render;
                     sc.onerror = () => { window.__ltxGateErr = 'script-failed'; };
                     document.head.appendChild(sc);
                 }
@@ -426,7 +437,7 @@ class TurnstileAPIServer:
                     tsType: window.__ltxTsType || null, renderRet: window.__ltxRenderRet || null,
                     bodyLen: document.body ? document.body.innerText.length : 0,
                 })""")
-                if i % 15 == 0 or state['gateErr']:
+                if i % 15 == 0:
                     logger.info(f"ltx-gate diag t={i}s hc={state['hc']} iframes={state['iframes']} "
                                 f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']} "
                                 f"ts={state.get('tsType')} renderRet={state.get('renderRet')}")
