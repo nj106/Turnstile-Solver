@@ -392,26 +392,15 @@ class TurnstileAPIServer:
                                             "content-security-policy-report-only")]
                 headers = {k: v for k, v in resp.headers.items()
                            if k.lower() not in ("content-security-policy",
-                                                "content-security-policy-report-only",
-                                                "content-length", "content-encoding")}
-                body = await resp.body()
-                # route.fetch body is still content-encoded; fulfilling it
-                # without the encoding header garbles the document.
-                enc = resp.headers.get("content-encoding", "").lower()
-                if "gzip" in enc:
-                    import gzip as _gzip
-                    body = _gzip.decompress(body)
-                elif "br" in enc:
-                    import brotli as _brotli
-                    body = _brotli.decompress(body)
-                meta = 0
-                if b"text/html" in headers.get("content-type", "").encode():
-                    body, meta = re.subn(
-                        rb"<meta[^>]+http-equiv\s*=\s*[\"']?content-security-policy[\"']?[^>]*>",
-                        b"", body, flags=re.I)
+                                                "content-security-policy-report-only")}
+                # Do not touch the body: it is brotli-encoded, and
+                # fulfilling raw bytes without content-encoding garbles
+                # the document (observed: quirks mode, empty title).
+                # No meta CSP on this site (meta_removed was 0).
                 logger.info(f"ltx-gate strip-csp url={route.request.url.split('?')[0]} "
-                            f"status={resp.status} dropped={dropped} meta_removed={meta}")
-                await route.fulfill(status=resp.status, headers=headers, body=body)
+                            f"status={resp.status} dropped={dropped} "
+                            f"encoding={resp.headers.get('content-encoding')}")
+                await route.fulfill(response=resp, headers=headers)
             await page.route(base + "/**", _strip_csp)
             await page.goto(base + '/', timeout=60000, wait_until='domcontentloaded')
             logger.info(f"ltx-gate real page title={await page.title()!r}")
