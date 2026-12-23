@@ -395,6 +395,15 @@ class TurnstileAPIServer:
                                                 "content-security-policy-report-only",
                                                 "content-length", "content-encoding")}
                 body = await resp.body()
+                # route.fetch body is still content-encoded; fulfilling it
+                # without the encoding header garbles the document.
+                enc = resp.headers.get("content-encoding", "").lower()
+                if "gzip" in enc:
+                    import gzip as _gzip
+                    body = _gzip.decompress(body)
+                elif "br" in enc:
+                    import brotli as _brotli
+                    body = _brotli.decompress(body)
                 meta = 0
                 if b"text/html" in headers.get("content-type", "").encode():
                     body, meta = re.subn(
