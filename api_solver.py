@@ -343,7 +343,7 @@ class TurnstileAPIServer:
                     if len(console_errs) < 8 else None)
             net_log = []
             def _on_resp(r):
-                if ('/api/' in r.url or 'challenges.cloudflare' in r.url) and len(net_log) < 20:
+                if len(net_log) < 30:
                     net_log.append(f"{r.request.method} {r.url.split('?')[0].split('/')[-2:] } {r.status}")
             page.on("response", _on_resp)
             page.on("requestfailed", lambda r: net_log.append(
@@ -413,6 +413,10 @@ class TurnstileAPIServer:
                             const j = await r.json().catch(() => ({}));
                             out.reason = j.reason || null;
                         } catch (e) { out.sessionErr = String(e).slice(0, 120); }
+                        out.resources = performance.getEntriesByType('resource')
+                            .map(e => e.name.split('/').slice(-2).join('/') + ':' + e.transferSize).slice(0, 25);
+                        out.appLen = (document.querySelector('#app') || {}).innerHTML?.length || 0;
+                        out.scripts = [...document.scripts].map(x => x.src.split('/').pop() || 'inline');
                         return out;
                     }""")
                     logger.info(f"ltx-gate probe: {probe}")
