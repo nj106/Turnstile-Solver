@@ -368,6 +368,46 @@ class TurnstileAPIServer:
             """)
             await page.goto(base + '/', timeout=60000, wait_until='domcontentloaded')
             logger.info(f"ltx-gate real page title={await page.title()!r}")
+            await page.wait_for_timeout(3000)
+            # Homepage itself does not render human-check (gate triggers on
+            # API use); mirror the site's own ak() human-check: explicit
+            # render in the real page, callback POSTs /api/verify.
+            await page.evaluate("""([sitekey, action]) => {
+                window.__ltxVerified = false;
+                const host = document.createElement('div');
+                host.className = 'boot human-check';
+                host.innerHTML = '<div class="hc-widget"></div><p class="hc-err" role="alert" hidden></p>';
+                host.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#111;display:flex;align-items:center;justify-content:center';
+                document.body.appendChild(host);
+                const widget = host.querySelector('.hc-widget');
+                const err = host.querySelector('.hc-err');
+                const render = () => {
+                    window.turnstile.render(widget, {
+                        sitekey, action, theme: 'dark',
+                        callback: async (token) => {
+                            try {
+                                const r = await fetch('/api/verify', {method: 'POST', credentials: 'include',
+                                    headers: {'Content-Type': 'application/json'},
+                                    body: JSON.stringify({token})});
+                                window.__ltxVerifyStatus = r.status;
+                                if (r.ok) { window.__ltxVerified = true; host.remove(); }
+                                else { err.textContent = 'verify ' + r.status; err.hidden = false; }
+                            } catch (e) { err.textContent = String(e); err.hidden = false; }
+                        },
+                        'error-callback': (code) => { window.__ltxGateErr = String(code); },
+                        'expired-callback': () => { try { window.turnstile.reset(); } catch (e) {} },
+                    });
+                };
+                if (window.turnstile) render();
+                else {
+                    const sc = document.createElement('script');
+                    sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                    sc.async = true;
+                    sc.onload = render;
+                    sc.onerror = () => { window.__ltxGateErr = 'script-failed'; };
+                    document.head.appendChild(sc);
+                }
+            }""", [sitekey, action])
             clicked_at = []
             passed = False
             seen_hc = False
@@ -376,7 +416,7 @@ class TurnstileAPIServer:
                     hc: !!document.querySelector('.human-check'),
                     iframes: document.querySelectorAll("iframe[src*='challenges.cloudflare.com']").length,
                     err: (document.querySelector('.hc-err') || {}).textContent || '',
-                    gateErr: window.__ltxGateErr,
+                    gateErr: window.__ltxGateErr, verified: !!window.__ltxVerified, verifyStatus: window.__ltxVerifyStatus || null,
                     bodyLen: document.body ? document.body.innerText.length : 0,
                 })""")
                 if i % 15 == 0 or state['gateErr']:
@@ -384,7 +424,7 @@ class TurnstileAPIServer:
                                 f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']}")
                 if state['hc']:
                     seen_hc = True
-                if (seen_hc and not state['hc']) or (not state['hc'] and state['bodyLen'] > 1500 and i > 5):
+                if state['verified'] or (seen_hc and not state['hc'] and state['verifyStatus'] == 200):
                     passed = True
                     break
                 # Click checkbox once shortly after iframe renders, retry at 40s.
