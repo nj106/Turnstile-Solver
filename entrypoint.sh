@@ -13,4 +13,4 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 exec python api_solver.py \
-  --browser_type chromium --host 0.0.0.0 --port 5000 --thread 1 --debug True $PROXY_ARGS
+  --browser_type "${BROWSER_TYPE:-chromium}" --host 0.0.0.0 --port 5000 --thread 1 --debug True $PROXY_ARGS

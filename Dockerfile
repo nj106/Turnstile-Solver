@@ -12,6 +12,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends xvfb xauth tzdata fonts-liberation fonts-noto-cjk ca-certificates \
  && pip install --no-cache-dir -r requirements.txt \
  && python -m patchright install --with-deps chromium \
+ && python -m patchright install-deps firefox \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m solver && chown -R solver:solver /app /ms-playwright
@@ -19,5 +20,6 @@ COPY --chown=solver:solver api_solver.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh
 
 USER solver
+RUN python -m camoufox fetch
 EXPOSE 5000
 ENTRYPOINT ["./entrypoint.sh"]
