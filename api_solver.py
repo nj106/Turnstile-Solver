@@ -363,6 +363,7 @@ class TurnstileAPIServer:
             logger.info(f"ltx-gate real page title={await page.title()!r}")
             clicked_at = []
             passed = False
+            seen_hc = False
             for i in range(110):
                 state = await page.evaluate("""() => ({
                     hc: !!document.querySelector('.human-check'),
@@ -374,7 +375,9 @@ class TurnstileAPIServer:
                 if i % 15 == 0 or state['gateErr']:
                     logger.info(f"ltx-gate diag t={i}s hc={state['hc']} iframes={state['iframes']} "
                                 f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']}")
-                if not state['hc'] and i > 2:
+                if state['hc']:
+                    seen_hc = True
+                if (seen_hc and not state['hc']) or (not state['hc'] and state['bodyLen'] > 1500 and i > 5):
                     passed = True
                     break
                 # Click checkbox once shortly after iframe renders, retry at 40s.
