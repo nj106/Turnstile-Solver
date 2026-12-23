@@ -324,7 +324,10 @@ class TurnstileAPIServer:
                     proxies = [line.strip() for line in proxy_file if line.strip()]
                 proxy = random.choice(proxies) if proxies else None
             ctx_kw = {"locale": "ja-JP", "timezone_id": "Asia/Tokyo",
-                      "viewport": {"width": 1366, "height": 768}}
+                      "viewport": {"width": 1366, "height": 768},
+                      # Site CSP (script-src 'self') blocks the injected
+                      # Turnstile api.js / inline render; bypass for gate.
+                      "bypass_csp": True}
             if proxy:
                 parts = proxy.split(':')
                 if len(parts) == 3:
@@ -382,7 +385,8 @@ class TurnstileAPIServer:
                 const widget = host.querySelector('.hc-widget');
                 const err = host.querySelector('.hc-err');
                 const render = () => {
-                    window.turnstile.render(widget, {
+                  try {
+                    window.__ltxRenderRet = String(window.turnstile.render(widget, {
                         sitekey, action, theme: 'dark',
                         callback: async (token) => {
                             try {
@@ -396,8 +400,10 @@ class TurnstileAPIServer:
                         },
                         'error-callback': (code) => { window.__ltxGateErr = String(code); },
                         'expired-callback': () => { try { window.turnstile.reset(); } catch (e) {} },
-                    });
+                    }));
+                  } catch (e) { window.__ltxGateErr = 'render-throw:' + String(e).slice(0, 100); }
                 };
+                window.__ltxTsType = typeof window.turnstile;
                 if (window.turnstile) render();
                 else {
                     const sc = document.createElement('script');
@@ -417,11 +423,13 @@ class TurnstileAPIServer:
                     iframes: document.querySelectorAll("iframe[src*='challenges.cloudflare.com']").length,
                     err: (document.querySelector('.hc-err') || {}).textContent || '',
                     gateErr: window.__ltxGateErr, verified: !!window.__ltxVerified, verifyStatus: window.__ltxVerifyStatus || null,
+                    tsType: window.__ltxTsType || null, renderRet: window.__ltxRenderRet || null,
                     bodyLen: document.body ? document.body.innerText.length : 0,
                 })""")
                 if i % 15 == 0 or state['gateErr']:
                     logger.info(f"ltx-gate diag t={i}s hc={state['hc']} iframes={state['iframes']} "
-                                f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']}")
+                                f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']} "
+                                f"ts={state.get('tsType')} renderRet={state.get('renderRet')}")
                 if state['hc']:
                     seen_hc = True
                 if state['verified'] or (seen_hc and not state['hc'] and state['verifyStatus'] == 200):
