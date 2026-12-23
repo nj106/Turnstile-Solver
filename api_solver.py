@@ -131,7 +131,14 @@ class TurnstileAPIServer:
         logger.info("Starting browser initialization")
         try:
             await self._initialize_browser()
-            await self._jz_init()
+            # javzimu is dormant (javsubs deleted, twin plugin suspended);
+            # solver now serves ltxlib only. No startup warmup / site visit
+            # unless JAVZIMU_WARMUP=1; endpoint lazy-inits on first call.
+            self._jz_lock = asyncio.Lock()
+            self._jz_page = None
+            self._jz_browser = None
+            if os.environ.get("JAVZIMU_WARMUP") == "1":
+                await self._jz_init()
         except Exception as e:
             logger.error(f"Failed to initialize browser: {str(e)}")
             raise
@@ -139,7 +146,8 @@ class TurnstileAPIServer:
     async def _jz_init(self) -> None:
         """Dedicated browser + persistent page for javzimu_search (cookies/quota
         must survive across requests; a fresh context per request re-gates)."""
-        self._jz_lock = asyncio.Lock()
+        if getattr(self, "_jz_lock", None) is None:
+            self._jz_lock = asyncio.Lock()
         self._jz_page = None
         playwright = await async_playwright().start()
         self._jz_browser = await playwright.chromium.launch(
@@ -597,6 +605,8 @@ class TurnstileAPIServer:
             return jsonify({"status": "error", "error": "'name' is required"}), 400
         async with self._jz_lock:
             try:
+                if getattr(self, "_jz_browser", None) is None:
+                    await self._jz_init()
                 if self._jz_page is None or self._jz_page.is_closed():
                     await self._jz_new_page()
                 page = self._jz_page
