@@ -15,7 +15,7 @@ RUN apt-get update \
  && python -m patchright install-deps firefox \
  && rm -rf /var/lib/apt/lists/*
 
-RUN useradd -m solver && chown -R solver:solver /app /ms-playwright
+RUN useradd -m solver && chown -R solver:solver /app /ms-playwright /usr/local/lib/python3.12/site-packages/fpgen
 COPY --chown=solver:solver api_solver.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh
 
