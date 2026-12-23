@@ -377,6 +377,33 @@ class TurnstileAPIServer:
                 }, 100);
                 setTimeout(() => clearInterval(iv), 30000);
             """)
+            # Strip CSP from documents: bypass_csp alone did not take
+            # effect, and api.js (GET 200) never defines window.turnstile
+            # in-page under patchright/Camoufox alike. Remove CSP headers
+            # and any <meta http-equiv="Content-Security-Policy">, then
+            # inject api.js via add_script_tag below.
+            async def _strip_csp(route):
+                if route.request.resource_type != "document":
+                    await route.continue_()
+                    return
+                resp = await route.fetch()
+                dropped = [k for k in resp.headers
+                           if k.lower() in ("content-security-policy",
+                                            "content-security-policy-report-only")]
+                headers = {k: v for k, v in resp.headers.items()
+                           if k.lower() not in ("content-security-policy",
+                                                "content-security-policy-report-only",
+                                                "content-length", "content-encoding")}
+                body = await resp.body()
+                meta = 0
+                if b"text/html" in headers.get("content-type", "").encode():
+                    body, meta = re.subn(
+                        rb"<meta[^>]+http-equiv\s*=\s*[\"']?content-security-policy[\"']?[^>]*>",
+                        b"", body, flags=re.I)
+                logger.info(f"ltx-gate strip-csp url={route.request.url.split('?')[0]} "
+                            f"status={resp.status} dropped={dropped} meta_removed={meta}")
+                await route.fulfill(status=resp.status, headers=headers, body=body)
+            await page.route(base + "/**", _strip_csp)
             await page.goto(base + '/', timeout=60000, wait_until='domcontentloaded')
             logger.info(f"ltx-gate real page title={await page.title()!r}")
             await page.wait_for_timeout(3000)
