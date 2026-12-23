@@ -386,21 +386,29 @@ class TurnstileAPIServer:
                 if route.request.resource_type != "document":
                     await route.continue_()
                     return
-                resp = await route.fetch()
+                # Ask origin for identity encoding: fulfilling an encoded
+                # (zstd/br) body through route.fulfill garbles the document
+                # in Firefox/Camoufox (quirks mode, empty title, garbled
+                # innerText, site scripts never run).
+                req_headers = {k: v for k, v in route.request.headers.items()
+                               if k.lower() != "accept-encoding"}
+                req_headers["accept-encoding"] = "identity"
+                resp = await route.fetch(headers=req_headers)
                 dropped = [k for k in resp.headers
                            if k.lower() in ("content-security-policy",
                                             "content-security-policy-report-only")]
                 headers = {k: v for k, v in resp.headers.items()
                            if k.lower() not in ("content-security-policy",
-                                                "content-security-policy-report-only")}
-                # Do not touch the body: it is brotli-encoded, and
-                # fulfilling raw bytes without content-encoding garbles
-                # the document (observed: quirks mode, empty title).
-                # No meta CSP on this site (meta_removed was 0).
+                                                "content-security-policy-report-only",
+                                                "content-length", "content-encoding")}
+                body = await resp.body()
+                body, meta = re.subn(
+                    rb"<meta[^>]+http-equiv\s*=\s*[\"']?content-security-policy[\"']?[^>]*>",
+                    b"", body, flags=re.I)
                 logger.info(f"ltx-gate strip-csp url={route.request.url.split('?')[0]} "
-                            f"status={resp.status} dropped={dropped} "
-                            f"encoding={resp.headers.get('content-encoding')}")
-                await route.fulfill(response=resp, headers=headers)
+                            f"status={resp.status} dropped={dropped} meta_removed={meta} "
+                            f"encoding={resp.headers.get('content-encoding')} body={len(body)}")
+                await route.fulfill(status=resp.status, headers=headers, body=body)
             await page.route(base + "/**", _strip_csp)
             await page.goto(base + '/', timeout=60000, wait_until='domcontentloaded')
             logger.info(f"ltx-gate real page title={await page.title()!r}")
