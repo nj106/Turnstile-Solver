@@ -123,7 +123,6 @@ class TurnstileAPIServer:
         self.app.route('/turnstile', methods=['GET'])(self.process_turnstile)
         self.app.route('/javzimu_search', methods=['GET'])(self.javzimu_search)
         self.app.route('/ltx-gate', methods=['POST'])(self.ltx_gate)
-        self.app.route('/ltx-diag', methods=['POST'])(self.ltx_diag)
         self.app.route('/result', methods=['GET'])(self.get_result)
         self.app.route('/')(self.index)
 
@@ -336,159 +335,24 @@ class TurnstileAPIServer:
                 raise ValueError("Invalid proxy format")
         return await browser.new_context(**ctx_kw)
 
-    async def ltx_diag(self):
-        """Script-layer diagnostics for api.js not defining window.turnstile.
+    async def _solve_ltx_gate(self, base, sitekey, action):
+        """Real-page gate solve, formal version (2026-12-24).
 
-        Experiments: blank+add_script_tag, CF demo page, ltxlib fetch+eval,
-        ltxlib site-style script element, ltxlib add_script_tag. Returns
-        typeof turnstile + errors per experiment. No secrets involved."""
+        Root cause of the 2026-12-23 failures: page.evaluate runs in an
+        isolated world, so window.turnstile always read undefined there
+        while api.js defined it in the main world. Fix: inject one inline
+        <script> via add_script_tag(content=...) so all gate logic runs in
+        the main world; it loads api.js?onload=..&render=explicit itself,
+        renders the widget mirroring the site's human-check, POSTs
+        /api/verify on callback, and reports state back through
+        document.documentElement.dataset (DOM is shared across worlds).
+        No CSP stripping layer (CSP was proven not the root
+        cause and that layer was a TLS failure point), no fetch-eval
+        fallback. Token/cookie values are never logged."""
         index, browser = await asyncio.wait_for(self.browser_pool.get(), timeout=30)
-        api = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
-        out = {}
         context = None
         try:
             context = await self._ltx_context(browser)
-
-            async def probe(page):
-                try:
-                    return await page.evaluate(
-                        "() => ({ts: typeof window.turnstile,"
-                        " iframes: document.querySelectorAll(\"iframe[src*='challenges.cloudflare.com']\").length,"
-                        " title: document.title.slice(0, 60)})")
-                except Exception as e:
-                    return {"err": f"{type(e).__name__}:{str(e)[:100]}"}
-
-            def watch(page, bucket):
-                page.on("console", lambda m: bucket.append(f"{m.type}:{m.text[:160]}")
-                        if len(bucket) < 20 else None)
-                page.on("pageerror", lambda e: bucket.append(f"pageerror:{str(e)[:160]}")
-                        if len(bucket) < 20 else None)
-                page.on("requestfailed", lambda r: bucket.append(
-                    f"reqfail:{r.url.split('?')[0][-70:]}:{r.failure}") if len(bucket) < 20 else None)
-
-            async def ltx_page():
-                page = await context.new_page()
-                msgs = []
-                watch(page, msgs)
-                await page.goto("https://ltxlib.dpdns.org/", timeout=60000,
-                                wait_until="domcontentloaded")
-                await page.wait_for_timeout(3000)
-                return page, msgs
-
-            # A: blank page + add_script_tag
-            try:
-                page = await context.new_page(); msgs = []; watch(page, msgs)
-                await page.goto("about:blank")
-                await page.add_script_tag(url=api)
-                await page.wait_for_timeout(3000)
-                out["blank_add_script_tag"] = {**await probe(page), "console": msgs}
-                await page.close()
-            except Exception as e:
-                out["blank_add_script_tag"] = {"err": f"{type(e).__name__}:{str(e)[:140]}"}
-
-            # B: Cloudflare demo page
-            try:
-                page = await context.new_page(); msgs = []; watch(page, msgs)
-                await page.goto("https://demo.turnstile.workers.dev/",
-                                timeout=45000, wait_until="domcontentloaded")
-                await page.wait_for_timeout(6000)
-                out["cf_demo"] = {**await probe(page), "console": msgs}
-                await page.close()
-            except Exception as e:
-                out["cf_demo"] = {"err": f"{type(e).__name__}:{str(e)[:140]}"}
-
-            # C: ltxlib page, fetch api.js body + eval it
-            try:
-                page, msgs = await ltx_page()
-                res = await page.evaluate("""async (api) => {
-                    const o = {};
-                    try {
-                        const r = await fetch(api);
-                        const t = await r.text();
-                        o.fetch = {status: r.status, len: t.length,
-                                   ctype: r.headers.get('content-type'),
-                                   head: t.slice(0, 60), tail: t.slice(-40)};
-                        try { (0, eval)(t); o.eval = 'ok'; }
-                        catch (e) { o.eval = 'throw:' + String(e).slice(0, 200); }
-                    } catch (e) { o.fetchErr = String(e).slice(0, 200); }
-                    o.ts = typeof window.turnstile;
-                    return o;
-                }""", api)
-                await page.wait_for_timeout(2000)
-                out["ltx_fetch_eval"] = {**res, **await probe(page), "console": msgs}
-                await page.close()
-            except Exception as e:
-                out["ltx_fetch_eval"] = {"err": f"{type(e).__name__}:{str(e)[:140]}"}
-
-            # D: ltxlib page, site-style script element
-            try:
-                page, msgs = await ltx_page()
-                await page.evaluate("""(api) => {
-                    window.__diagEv = [];
-                    const n = document.createElement('script');
-                    n.src = api; n.async = true;
-                    n.onload = () => window.__diagEv.push('onload ts=' + typeof window.turnstile);
-                    n.onerror = () => window.__diagEv.push('onerror');
-                    document.head.append(n);
-                }""", api)
-                await page.wait_for_timeout(8000)
-                ev = await page.evaluate("() => window.__diagEv || []")
-                out["ltx_script_element"] = {**await probe(page), "events": ev, "console": msgs}
-                await page.close()
-            except Exception as e:
-                out["ltx_script_element"] = {"err": f"{type(e).__name__}:{str(e)[:140]}"}
-
-            # E: ltxlib page, add_script_tag (current gate path)
-            try:
-                page, msgs = await ltx_page()
-                await page.add_script_tag(url=api)
-                await page.wait_for_timeout(5000)
-                out["ltx_add_script_tag"] = {**await probe(page), "console": msgs}
-                await page.close()
-            except Exception as e:
-                out["ltx_add_script_tag"] = {"err": f"{type(e).__name__}:{str(e)[:140]}"}
-        finally:
-            if context is not None:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
-            await self.browser_pool.put((index, browser))
-        logger.info(f"ltx-diag result: {json.dumps(out)[:3000]}")
-        return jsonify(out)
-
-    async def _solve_ltx_gate(self, base, sitekey, action):
-        """Real-page gate solve (2026-12-23): synthetic page no longer gets
-        tokens after the site tightened Turnstile. Open the real homepage,
-        let its human-check widget render explicitly, click the checkbox
-        once, and let the page callback POST /api/verify itself; success =
-        human-check element gone. Diagnostics: iframe presence, hc-err
-        text, turnstile error-callback code (via render wrapper), title,
-        console errors. Token/cookie values are never logged."""
-        index, browser = await asyncio.wait_for(self.browser_pool.get(), timeout=30)
-        context = None
-        try:
-            proxy = None
-            if self.proxy_support:
-                proxy_file_path = os.path.join(os.getcwd(), "proxies.txt")
-                with open(proxy_file_path) as proxy_file:
-                    proxies = [line.strip() for line in proxy_file if line.strip()]
-                proxy = random.choice(proxies) if proxies else None
-            ctx_kw = {"locale": "ja-JP", "timezone_id": "Asia/Tokyo",
-                      "viewport": {"width": 1366, "height": 768},
-                      # Site CSP (script-src 'self') blocks the injected
-                      # Turnstile api.js / inline render; bypass for gate.
-                      "bypass_csp": True}
-            if proxy:
-                parts = proxy.split(':')
-                if len(parts) == 3:
-                    ctx_kw["proxy"] = {"server": proxy}
-                elif len(parts) == 5:
-                    scheme, ip, port, user, pw = parts
-                    ctx_kw["proxy"] = {"server": f"{scheme}://{ip}:{port}", "username": user, "password": pw}
-                else:
-                    raise ValueError("Invalid proxy format")
-            context = await browser.new_context(**ctx_kw)
             page = await context.new_page()
             console_errs = []
             page.on("console", lambda m: console_errs.append(f"{m.type}:{m.text[:160]}")
@@ -496,143 +360,80 @@ class TurnstileAPIServer:
             page.on("pageerror", lambda e: console_errs.append(f"pageerror:{str(e)[:160]}")
                     if len(console_errs) < 20 else None)
             net_log = []
-            def _on_resp(r):
-                if len(net_log) < 30:
-                    net_log.append(f"{r.request.method} {r.url.split('?')[0].split('/')[-2:] } {r.status}")
-            page.on("response", _on_resp)
+            page.on("response", lambda r: net_log.append(
+                f"{r.request.method} {'/'.join(r.url.split('?')[0].split('/')[-2:])} {r.status}")
+                if len(net_log) < 30 else None)
             page.on("requestfailed", lambda r: net_log.append(
                 f"FAILED {r.url.split('?')[0][-60:]} {r.failure}") if len(net_log) < 20 else None)
-            # Wrap turnstile.render to capture error-callback codes.
-            await page.add_init_script("""
-                window.__ltxGateErr = null;
-                const iv = setInterval(() => {
-                  if (window.turnstile && window.turnstile.render && !window.__ltxWrapped) {
-                    window.__ltxWrapped = true;
-                    const orig = window.turnstile.render.bind(window.turnstile);
-                    window.turnstile.render = (el, opts) => {
-                      const o = Object.assign({}, opts);
-                      const ec = o['error-callback'];
-                      o['error-callback'] = (code) => { window.__ltxGateErr = String(code); if (ec) ec(code); };
-                      return orig(el, o);
-                    };
-                    clearInterval(iv);
-                  }
-                }, 100);
-                setTimeout(() => clearInterval(iv), 30000);
-            """)
-            # Strip CSP from documents: bypass_csp alone did not take
-            # effect, and api.js (GET 200) never defines window.turnstile
-            # in-page under patchright/Camoufox alike. Remove CSP headers
-            # and any <meta http-equiv="Content-Security-Policy">, then
-            # inject api.js via add_script_tag below.
-            async def _strip_csp(route):
-                if route.request.resource_type != "document":
-                    await route.continue_()
-                    return
-                # Ask origin for identity encoding: fulfilling an encoded
-                # (zstd/br) body through route.fulfill garbles the document
-                # in Firefox/Camoufox (quirks mode, empty title, garbled
-                # innerText, site scripts never run).
-                req_headers = {k: v for k, v in route.request.headers.items()
-                               if k.lower() != "accept-encoding"}
-                req_headers["accept-encoding"] = "identity"
-                resp = await route.fetch(headers=req_headers)
-                dropped = [k for k in resp.headers
-                           if k.lower() in ("content-security-policy",
-                                            "content-security-policy-report-only")]
-                headers = {k: v for k, v in resp.headers.items()
-                           if k.lower() not in ("content-security-policy",
-                                                "content-security-policy-report-only",
-                                                "content-length", "content-encoding")}
-                body = await resp.body()
-                body, meta = re.subn(
-                    rb"<meta[^>]+http-equiv\s*=\s*[\"']?content-security-policy[\"']?[^>]*>",
-                    b"", body, flags=re.I)
-                logger.info(f"ltx-gate strip-csp url={route.request.url.split('?')[0]} "
-                            f"status={resp.status} dropped={dropped} meta_removed={meta} "
-                            f"encoding={resp.headers.get('content-encoding')} body={len(body)}")
-                await route.fulfill(status=resp.status, headers=headers, body=body)
-            await page.route(base + "/**", _strip_csp)
             await page.goto(base + '/', timeout=60000, wait_until='domcontentloaded')
             logger.info(f"ltx-gate real page title={await page.title()!r}")
             await page.wait_for_timeout(3000)
-            # Homepage itself does not render human-check (gate triggers on
-            # API use); mirror the site's own ak() human-check: explicit
-            # render in the real page, callback POSTs /api/verify.
-            await page.evaluate("""([sitekey, action]) => {
-                window.__ltxVerified = false;
-                const host = document.createElement('div');
-                host.className = 'boot human-check';
-                host.innerHTML = '<div class="hc-widget"></div><p class="hc-err" role="alert" hidden></p>';
-                host.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#111;display:flex;align-items:center;justify-content:center';
-                document.body.appendChild(host);
-                const widget = host.querySelector('.hc-widget');
-                const err = host.querySelector('.hc-err');
-                const render = () => {
-                  try {
-                    window.__ltxRenderRet = String(window.turnstile.render(widget, {
-                        sitekey, action, theme: 'dark',
-                        callback: async (token) => {
-                            try {
-                                const r = await fetch('/api/verify', {method: 'POST', credentials: 'include',
-                                    headers: {'Content-Type': 'application/json'},
-                                    body: JSON.stringify({token})});
-                                window.__ltxVerifyStatus = r.status;
-                                if (r.ok) { window.__ltxVerified = true; host.remove(); }
-                                else { err.textContent = 'verify ' + r.status; err.hidden = false; }
-                            } catch (e) { err.textContent = String(e); err.hidden = false; }
-                        },
-                        'error-callback': (code) => { window.__ltxGateErr = String(code); },
-                        'expired-callback': () => { try { window.turnstile.reset(); } catch (e) {} },
-                    }));
-                  } catch (e) { window.__ltxGateErr = 'render-throw:' + String(e).slice(0, 100); }
-                };
-                window.__ltxTsType = typeof window.turnstile;
-                // api.js script onload fires before window.turnstile is
-                // defined; poll until ready (up to 60s) then render once.
-                let tries = 0;
-                const iv = setInterval(() => {
-                    window.__ltxTsType = typeof window.turnstile;
-                    if (window.turnstile && window.turnstile.render) {
-                        clearInterval(iv);
-                        render();
-                    } else if (++tries > 120) {
-                        clearInterval(iv);
-                        window.__ltxGateErr = 'turnstile-never-ready';
-                    }
-                }, 500);
-            }""", [sitekey, action])
-            # Site CSP blocks in-page script injection (api.js never
-            # fetched); add_script_tag goes via CDP and bypasses CSP.
-            try:
-                await page.add_script_tag(
-                    url="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit")
-                logger.info("ltx-gate api.js injected via add_script_tag")
-            except Exception as e:
-                logger.info(f"ltx-gate add_script_tag failed: {type(e).__name__} {str(e)[:100]}")
+            inline = """
+(() => {
+  const ds = document.documentElement.dataset;
+  ds.ltxState = 'loading';
+  const host = document.createElement('div');
+  host.className = 'boot human-check';
+  host.innerHTML = '<div class="hc-widget"></div><p class="hc-err" role="alert" hidden></p>';
+  host.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#111;display:flex;align-items:center;justify-content:center';
+  document.body.appendChild(host);
+  const widget = host.querySelector('.hc-widget');
+  const err = host.querySelector('.hc-err');
+  window.__ltxOnload = () => {
+    ds.ltxTs = typeof window.turnstile;
+    try {
+      ds.ltxRenderRet = String(window.turnstile.render(widget, {
+        sitekey: __SITEKEY__, action: __ACTION__, theme: 'dark',
+        callback: async (token) => {
+          ds.ltxState = 'verifying';
+          try {
+            const r = await fetch('/api/verify', {method: 'POST', credentials: 'include',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({token})});
+            ds.ltxVerifyStatus = String(r.status);
+            if (r.ok) { ds.ltxState = 'verified'; host.remove(); }
+            else { ds.ltxState = 'verify-failed'; err.textContent = 'verify ' + r.status; err.hidden = false; }
+          } catch (e) { ds.ltxState = 'verify-error'; err.textContent = String(e).slice(0, 120); err.hidden = false; }
+        },
+        'error-callback': (code) => { ds.ltxGateErr = String(code); ds.ltxState = 'gate-error'; },
+        'expired-callback': () => { try { window.turnstile.reset(); } catch (e) {} },
+      }));
+      ds.ltxState = 'rendered';
+    } catch (e) { ds.ltxGateErr = 'render-throw:' + String(e).slice(0, 100); ds.ltxState = 'gate-error'; }
+  };
+  const s = document.createElement('script');
+  s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=__ltxOnload&render=explicit';
+  s.async = true;
+  s.onerror = () => { ds.ltxGateErr = 'api.js-load-error'; ds.ltxState = 'gate-error'; };
+  document.head.appendChild(s);
+  setTimeout(() => { if (ds.ltxState === 'loading') { ds.ltxGateErr = 'turnstile-never-ready'; ds.ltxState = 'gate-error'; } }, 60000);
+})();
+""".replace("__SITEKEY__", json.dumps(sitekey)).replace("__ACTION__", json.dumps(action))
+            await page.add_script_tag(content=inline)
+            logger.info("ltx-gate main-world inline script injected")
             clicked_at = []
             passed = False
-            seen_hc = False
             for i in range(110):
-                state = await page.evaluate("""() => ({
-                    hc: !!document.querySelector('.human-check'),
-                    iframes: document.querySelectorAll("iframe[src*='challenges.cloudflare.com']").length,
-                    err: (document.querySelector('.hc-err') || {}).textContent || '',
-                    gateErr: window.__ltxGateErr, verified: !!window.__ltxVerified, verifyStatus: window.__ltxVerifyStatus || null,
-                    tsType: window.__ltxTsType || null, renderRet: window.__ltxRenderRet || null,
-                    bodyLen: document.body ? document.body.innerText.length : 0,
-                })""")
+                state = await page.evaluate("""() => {
+                    const ds = document.documentElement.dataset;
+                    return {
+                      hc: !!document.querySelector('.human-check'),
+                      iframes: document.querySelectorAll("iframe[src*='challenges.cloudflare.com']").length,
+                      err: (document.querySelector('.hc-err') || {}).textContent || '',
+                      gateErr: ds.ltxGateErr || null, ltxState: ds.ltxState || null,
+                      verifyStatus: ds.ltxVerifyStatus || null,
+                      tsType: ds.ltxTs || null, renderRet: ds.ltxRenderRet || null,
+                    };
+                }""")
                 if i % 15 == 0:
-                    logger.info(f"ltx-gate diag t={i}s hc={state['hc']} iframes={state['iframes']} "
-                                f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']} "
-                                f"ts={state.get('tsType')} renderRet={state.get('renderRet')}")
-                if state['hc']:
-                    seen_hc = True
-                if state['verified'] or (seen_hc and not state['hc'] and state['verifyStatus'] == 200):
+                    logger.info(f"ltx-gate diag t={i}s state={state['ltxState']} hc={state['hc']} "
+                                f"iframes={state['iframes']} err={state['err'][:60]!r} "
+                                f"gateErr={state['gateErr']} ts={state['tsType']} renderRet={state['renderRet']}")
+                if state['ltxState'] == 'verified':
                     passed = True
                     break
-                # Click checkbox once shortly after iframe renders, retry at 40s.
-                if state['iframes'] and ((not clicked_at and i >= 3) or (len(clicked_at) == 1 and i >= clicked_at[0] + 40)):
+                if state['iframes'] and ((not clicked_at and i >= 3)
+                                          or (len(clicked_at) == 1 and i >= clicked_at[0] + 40)):
                     box = await page.locator("iframe[src*='challenges.cloudflare.com']").first.bounding_box()
                     if box:
                         await page.mouse.move(box["x"] + 120, box["y"] + 20, steps=12)
@@ -642,61 +443,12 @@ class TurnstileAPIServer:
                         await page.mouse.click(box["x"] + 27, box["y"] + box["height"] / 2)
                         clicked_at.append(i)
                         logger.info(f"ltx-gate clicked checkbox t={i}s")
-                if state.get('tsType') == 'undefined' and i in (12, 30):
-                    # Injection fallbacks: add_script_tag loads api.js
-                    # (GET 200) but window.turnstile stays undefined.
-                    try:
-                        if i == 12:
-                            fb = await page.evaluate("""async () => {
-                                const api = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                                const o = {};
-                                try {
-                                    const r = await fetch(api);
-                                    const t = await r.text();
-                                    o.fetch = {status: r.status, len: t.length, head: t.slice(0, 40)};
-                                    try { (0, eval)(t); o.eval = 'ok'; }
-                                    catch (e) { o.eval = 'throw:' + String(e).slice(0, 160); }
-                                } catch (e) { o.fetchErr = String(e).slice(0, 160); }
-                                o.ts = typeof window.turnstile;
-                                return o;
-                            }""")
-                            logger.info(f"ltx-gate fallback fetch+eval: {fb}")
-                        else:
-                            await page.evaluate("""() => {
-                                const n = document.createElement('script');
-                                n.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                                n.async = true;
-                                document.head.append(n);
-                            }""")
-                            logger.info("ltx-gate fallback site-style script element")
-                    except Exception as e:
-                        logger.info(f"ltx-gate fallback failed: {type(e).__name__} {str(e)[:100]}")
                 await page.wait_for_timeout(1000)
             if console_errs:
                 logger.info(f"ltx-gate console: {console_errs}")
             logger.info(f"ltx-gate net: {net_log}")
             if not passed:
-                try:
-                    probe = await page.evaluate("""async () => {
-                        const out = {body: document.body.innerText.slice(0, 160)};
-                        try {
-                            const r = await fetch('/api/crypto/session', {method: 'POST', credentials: 'include',
-                                headers: {'Content-Type': 'application/json'}, body: '{}'});
-                            out.sessionStatus = r.status;
-                            const j = await r.json().catch(() => ({}));
-                            out.reason = j.reason || null;
-                        } catch (e) { out.sessionErr = String(e).slice(0, 120); }
-                        out.resources = performance.getEntriesByType('resource')
-                            .map(e => e.name.split('/').slice(-2).join('/') + ':' + e.transferSize).slice(0, 25);
-                        out.appLen = (document.querySelector('#app') || {}).innerHTML?.length || 0;
-                        out.scripts = [...document.scripts].map(x => x.src.split('/').pop() || 'inline');
-                        return out;
-                    }""")
-                    logger.info(f"ltx-gate probe: {probe}")
-                except Exception as e:
-                    logger.info(f"ltx-gate probe failed: {type(e).__name__}")
-            if not passed:
-                logger.error("ltx-gate: human-check did not pass (real page)")
+                logger.error("ltx-gate: human-check did not pass (real page, main-world inline)")
                 return None
             await page.wait_for_timeout(1500)
             cookies = await context.cookies()
