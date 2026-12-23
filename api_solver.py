@@ -341,6 +341,13 @@ class TurnstileAPIServer:
                     if m.type in ("error", "warning") and len(console_errs) < 8 else None)
             page.on("pageerror", lambda e: console_errs.append(f"pageerror:{str(e)[:140]}")
                     if len(console_errs) < 8 else None)
+            net_log = []
+            def _on_resp(r):
+                if ('/api/' in r.url or 'challenges.cloudflare' in r.url) and len(net_log) < 20:
+                    net_log.append(f"{r.request.method} {r.url.split('?')[0].split('/')[-2:] } {r.status}")
+            page.on("response", _on_resp)
+            page.on("requestfailed", lambda r: net_log.append(
+                f"FAILED {r.url.split('?')[0][-60:]} {r.failure}") if len(net_log) < 20 else None)
             # Wrap turnstile.render to capture error-callback codes.
             await page.add_init_script("""
                 window.__ltxGateErr = null;
@@ -394,6 +401,23 @@ class TurnstileAPIServer:
                 await page.wait_for_timeout(1000)
             if console_errs:
                 logger.info(f"ltx-gate console: {console_errs}")
+            logger.info(f"ltx-gate net: {net_log}")
+            if not passed:
+                try:
+                    probe = await page.evaluate("""async () => {
+                        const out = {body: document.body.innerText.slice(0, 160)};
+                        try {
+                            const r = await fetch('/api/crypto/session', {method: 'POST', credentials: 'include',
+                                headers: {'Content-Type': 'application/json'}, body: '{}'});
+                            out.sessionStatus = r.status;
+                            const j = await r.json().catch(() => ({}));
+                            out.reason = j.reason || null;
+                        } catch (e) { out.sessionErr = String(e).slice(0, 120); }
+                        return out;
+                    }""")
+                    logger.info(f"ltx-gate probe: {probe}")
+                except Exception as e:
+                    logger.info(f"ltx-gate probe failed: {type(e).__name__}")
             if not passed:
                 logger.error("ltx-gate: human-check did not pass (real page)")
                 return None
