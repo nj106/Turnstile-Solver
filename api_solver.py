@@ -307,6 +307,13 @@ class TurnstileAPIServer:
         return jsonify(result)
 
     async def _solve_ltx_gate(self, base, sitekey, action):
+        """Real-page gate solve (2026-12-23): synthetic page no longer gets
+        tokens after the site tightened Turnstile. Open the real homepage,
+        let its human-check widget render explicitly, click the checkbox
+        once, and let the page callback POST /api/verify itself; success =
+        human-check element gone. Diagnostics: iframe presence, hc-err
+        text, turnstile error-callback code (via render wrapper), title,
+        console errors. Token/cookie values are never logged."""
         index, browser = await asyncio.wait_for(self.browser_pool.get(), timeout=30)
         context = None
         try:
@@ -316,57 +323,85 @@ class TurnstileAPIServer:
                 with open(proxy_file_path) as proxy_file:
                     proxies = [line.strip() for line in proxy_file if line.strip()]
                 proxy = random.choice(proxies) if proxies else None
+            ctx_kw = {"locale": "ja-JP", "timezone_id": "Asia/Tokyo",
+                      "viewport": {"width": 1366, "height": 768}}
             if proxy:
                 parts = proxy.split(':')
                 if len(parts) == 3:
-                    context = await browser.new_context(proxy={"server": proxy})
+                    ctx_kw["proxy"] = {"server": proxy}
                 elif len(parts) == 5:
                     scheme, ip, port, user, pw = parts
-                    context = await browser.new_context(proxy={"server": f"{scheme}://{ip}:{port}", "username": user, "password": pw})
+                    ctx_kw["proxy"] = {"server": f"{scheme}://{ip}:{port}", "username": user, "password": pw}
                 else:
                     raise ValueError("Invalid proxy format")
-            else:
-                context = await browser.new_context()
+            context = await browser.new_context(**ctx_kw)
             page = await context.new_page()
-            page_data = ('<!DOCTYPE html><html><head><meta charset="UTF-8">'
-                '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script></head>'
-                f'<body><div class="cf-turnstile" style="background: white;" data-sitekey="{sitekey}" data-action="{action}"></div></body></html>')
-            await page.route(base + '/', lambda route: route.fulfill(body=page_data, status=200, content_type='text/html'))
-            await page.goto(base + '/', timeout=60000)
-            try:
-                await page.wait_for_selector("iframe[src*='challenges.cloudflare.com']", timeout=15000)
-            except Exception:
-                pass
-            await page.eval_on_selector("//div[@class='cf-turnstile']", "el => el.style.width = '70px'")
-            await asyncio.sleep(2)
-            token = ''
-            for _ in range(40):
-                try:
-                    token = await page.input_value("[name=cf-turnstile-response]", timeout=2000)
-                except Exception:
-                    token = ''
-                if token:
+            console_errs = []
+            page.on("console", lambda m: console_errs.append(m.text[:160])
+                    if m.type in ("error", "warning") and len(console_errs) < 8 else None)
+            page.on("pageerror", lambda e: console_errs.append(f"pageerror:{str(e)[:140]}")
+                    if len(console_errs) < 8 else None)
+            # Wrap turnstile.render to capture error-callback codes.
+            await page.add_init_script("""
+                window.__ltxGateErr = null;
+                const iv = setInterval(() => {
+                  if (window.turnstile && window.turnstile.render && !window.__ltxWrapped) {
+                    window.__ltxWrapped = true;
+                    const orig = window.turnstile.render.bind(window.turnstile);
+                    window.turnstile.render = (el, opts) => {
+                      const o = Object.assign({}, opts);
+                      const ec = o['error-callback'];
+                      o['error-callback'] = (code) => { window.__ltxGateErr = String(code); if (ec) ec(code); };
+                      return orig(el, o);
+                    };
+                    clearInterval(iv);
+                  }
+                }, 100);
+                setTimeout(() => clearInterval(iv), 30000);
+            """)
+            await page.goto(base + '/', timeout=60000, wait_until='domcontentloaded')
+            logger.info(f"ltx-gate real page title={await page.title()!r}")
+            clicked_at = []
+            passed = False
+            for i in range(110):
+                state = await page.evaluate("""() => ({
+                    hc: !!document.querySelector('.human-check'),
+                    iframes: document.querySelectorAll("iframe[src*='challenges.cloudflare.com']").length,
+                    err: (document.querySelector('.hc-err') || {}).textContent || '',
+                    gateErr: window.__ltxGateErr,
+                    bodyLen: document.body ? document.body.innerText.length : 0,
+                })""")
+                if i % 15 == 0 or state['gateErr']:
+                    logger.info(f"ltx-gate diag t={i}s hc={state['hc']} iframes={state['iframes']} "
+                                f"err={state['err'][:60]!r} gateErr={state['gateErr']} bodyLen={state['bodyLen']}")
+                if not state['hc'] and i > 2:
+                    passed = True
                     break
-                try:
-                    await page.locator("//div[@class='cf-turnstile']").click(timeout=1000)
-                except Exception:
-                    pass
-                await asyncio.sleep(2)
-            if not token:
-                logger.error("ltx-gate: no turnstile token")
+                # Click checkbox once shortly after iframe renders, retry at 40s.
+                if state['iframes'] and ((not clicked_at and i >= 3) or (len(clicked_at) == 1 and i >= clicked_at[0] + 40)):
+                    box = await page.locator("iframe[src*='challenges.cloudflare.com']").first.bounding_box()
+                    if box:
+                        await page.mouse.move(box["x"] + 120, box["y"] + 20, steps=12)
+                        await page.wait_for_timeout(400)
+                        await page.mouse.move(box["x"] + 27, box["y"] + box["height"] / 2, steps=8)
+                        await page.wait_for_timeout(300)
+                        await page.mouse.click(box["x"] + 27, box["y"] + box["height"] / 2)
+                        clicked_at.append(i)
+                        logger.info(f"ltx-gate clicked checkbox t={i}s")
+                await page.wait_for_timeout(1000)
+            if console_errs:
+                logger.info(f"ltx-gate console: {console_errs}")
+            if not passed:
+                logger.error("ltx-gate: human-check did not pass (real page)")
                 return None
-            res = await page.evaluate("""async (t) => {
-                const r = await fetch('/api/verify', {method: 'POST', credentials: 'include',
-                    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: t})});
-                return [r.status, await r.text()];
-            }""", token)
-            logger.info(f"ltx-gate verify status={res[0]} body={str(res[1])[:200]}")
-            if res[0] != 200:
-                return None
+            await page.wait_for_timeout(1500)
             cookies = await context.cookies()
             ua = await page.evaluate("() => navigator.userAgent")
             out = [{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c["path"]}
                    for c in cookies if c["domain"].endswith("ltxlib.dpdns.org")]
+            if not out:
+                logger.error("ltx-gate: passed but no site cookies exported")
+                return None
             exps = [c["expires"] for c in cookies if c.get("expires", -1) and c["expires"] > 0]
             expires_at = int(min(exps)) if exps else int(time.time()) + 3600
             logger.success(f"ltx-gate ok cookies={[c['name'] for c in out]}")
