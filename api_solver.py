@@ -425,14 +425,15 @@ class TurnstileAPIServer:
                         window.__ltxGateErr = 'turnstile-never-ready';
                     }
                 }, 500);
-                if (!window.turnstile) {
-                    const sc = document.createElement('script');
-                    sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-                    sc.async = true;
-                    sc.onerror = () => { window.__ltxGateErr = 'script-failed'; };
-                    document.head.appendChild(sc);
-                }
             }""", [sitekey, action])
+            # Site CSP blocks in-page script injection (api.js never
+            # fetched); add_script_tag goes via CDP and bypasses CSP.
+            try:
+                await page.add_script_tag(
+                    url="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit")
+                logger.info("ltx-gate api.js injected via add_script_tag")
+            except Exception as e:
+                logger.info(f"ltx-gate add_script_tag failed: {type(e).__name__} {str(e)[:100]}")
             clicked_at = []
             passed = False
             seen_hc = False
