@@ -14,10 +14,9 @@ RUN apt-get update \
  && python -m patchright install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/*
 
-COPY api_solver.py entrypoint.sh ./
-RUN useradd -m solver \
- && chown -R solver:solver /app /ms-playwright \
- && chmod +x entrypoint.sh
+RUN useradd -m solver && chown -R solver:solver /app /ms-playwright
+COPY --chown=solver:solver api_solver.py entrypoint.sh ./
+RUN chmod +x entrypoint.sh
 
 USER solver
 EXPOSE 5000
