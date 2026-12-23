@@ -16,10 +16,11 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m solver && chown -R solver:solver /app /ms-playwright /usr/local/lib/python3.12/site-packages/fpgen
+USER solver
+# Before code copy: camoufox fetch hits GitHub API (rate-limited);
+# keep it in a cached layer so code-only changes do not refetch.
+RUN --mount=type=secret,id=GITHUB_TOKEN,env=GITHUB_TOKEN python -m camoufox fetch
 COPY --chown=solver:solver api_solver.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh
-
-USER solver
-RUN python -m camoufox fetch
 EXPOSE 5000
 ENTRYPOINT ["./entrypoint.sh"]
